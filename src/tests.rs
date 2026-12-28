@@ -1,5 +1,31 @@
 use super::*;
 
+struct FakeCli {
+    args: &'static [&'static str],
+    stdout: &'static [u8],
+    success: bool,
+}
+
+impl FakeCli {
+    fn new(args: &'static [&'static str], stdout: &'static [u8], success: bool) -> Self {
+        Self {
+            args,
+            stdout,
+            success,
+        }
+    }
+}
+
+impl Cli for FakeCli {
+    fn run(&mut self, args: &[&str]) -> io::Result<CliOutput> {
+        assert_eq!(args, self.args);
+        Ok(CliOutput {
+            success: self.success,
+            stdout: self.stdout.to_vec(),
+        })
+    }
+}
+
 #[test]
 fn menu_marks_the_active_account_and_shows_remaining_usage() {
     let json = br#"{"schema_version":1,"command":"list","accounts":[
@@ -40,12 +66,11 @@ fn shows_workspace_and_marks_expired_usage_as_stale() {
 
 #[test]
 fn switching_sends_the_stable_key_and_reports_partial_success() {
-    let mut cli = std::process::Command::new("/bin/sh");
-    cli.args(["-c", r#"
-        [ "$#" = 3 ] && [ "$1" = switch ] && [ "$2" = "user::acct" ] && [ "$3" = --json ] || exit 2
-        echo '{"schema_version":1,"command":"switch","switched_to":{"account_key":"user::acct"},"daemon":"restart_failed"}'
-        exit 1
-    "#, "codex-auth"]);
+    let mut cli = FakeCli::new(
+        &["switch", "user::acct", "--json"],
+        br#"{"schema_version":1,"command":"switch","switched_to":{"account_key":"user::acct"},"daemon":"restart_failed"}"#,
+        false,
+    );
     assert_eq!(
         switch(&mut cli, "user::acct"),
         Err("Account changed. Restart Codex to apply it.")
@@ -73,15 +98,11 @@ fn refresh_failure_is_visible_and_keeps_the_account_selectable() {
 
 #[test]
 fn local_menu_load_explains_how_to_add_the_first_account() {
-    let mut cli = Command::new("/bin/sh");
-    cli.args([
-        "-c",
-        r#"
-        [ "$*" = "list --skip-api --json" ] || exit 2
-        echo '{"schema_version":1,"command":"list","accounts":[]}'
-    "#,
-        "codex-auth",
-    ]);
+    let mut cli = FakeCli::new(
+        &["list", "--skip-api", "--json"],
+        br#"{"schema_version":1,"command":"list","accounts":[]}"#,
+        true,
+    );
     let items = list(&mut cli, false).unwrap();
     assert_eq!(
         items,
