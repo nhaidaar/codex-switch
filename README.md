@@ -23,7 +23,7 @@ Switch between saved Codex accounts from the macOS menu bar, Linux system tray, 
 2. Run `./codex-switch` from the extracted folder. Look for the `>_` icon in the system tray.
 3. Click the icon. The checkmark shows the active account. Choose another account to switch.
 
-The icon needs a StatusNotifierItem tray host such as KDE Plasma, waybar, or XFCE’s panel plugin. GNOME needs an AppIndicator extension. On Debian/Ubuntu install the runtime libraries with `apt-get install libxkbcommon0 libwayland-client0 libxkbcommon-x11-0`; on Fedora use `libxkbcommon libxkbcommon-x11 wayland-client`, and on Arch use `libxkbcommon libxkbcommon-x11 wayland`.
+The icon needs a StatusNotifierItem tray host such as KDE Plasma, waybar, or XFCE’s panel plugin. GNOME needs an AppIndicator extension. On Debian/Ubuntu install the runtime libraries with `apt-get install libxkbcommon0 libwayland-client0 libxkbcommon-x11-0`; on Fedora use `libxkbcommon libxkbcommon-x11 wayland-client`, and on Arch use `libxkbcommon libxkbcommon-x11 wayland`. **Check for Updates…** also needs `curl` on `PATH`.
 
 ### Windows
 
@@ -49,6 +49,7 @@ After signing in, reopen the menu to save that account. Repeat for each account.
 ## Usage and switching
 
 - Opening the menu reads local usage. **Refresh Usage** requests fresh data for all accounts. A stale percentage is the last measurement before a reset.
+- **Check for Updates…** compares your installed version with the latest stable GitHub release. Progress and the result appear in the menu, and on macOS beside the menu bar icon. The result stays in the menu until your next check. If an update is available, choose **View Release** to download it. Installation is manual.
 - Switching changes the shared Codex credentials. [Daemon reloads or restarts](https://github.com/Loongphy/codex-auth/blob/main/docs/commands/switch.md) can interrupt active sessions. Finish your current turn first. Restart any client that still shows the old account.
 - The app stays in the menu bar or system tray until you quit. It does not add a login item.
 
@@ -83,7 +84,9 @@ cargo test --release --locked
 .\bundle.ps1
 ```
 
-Find the package and its `.sha256` file in `target/`: a DMG on macOS, a `.tar.gz` on Linux, and a `.zip` on Windows. The editable [SVG logo](assets/logo.svg) supplies the app icon and the macOS menu bar glyph.
+Find the package and its `.sha256` file in `target/`: a DMG on macOS, a `.tar.gz` on Linux, and a `.zip` on Windows. The [app icon](assets/logo.svg) and [menu bar glyph](assets/tray.svg) have separate SVG sources.
+
+Each push to `main` runs the [macOS workflow](.github/workflows/macos.yml), while the [CI workflow](.github/workflows/ci.yml) tests and packages Linux and Windows on pushes and pull requests. Download the platform package and checksum from the workflow run’s artifacts. Publishing a GitHub release is a separate step.
 
 ## License
 
