@@ -1,7 +1,7 @@
 use rune::{App, AppSpec, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use serde::Deserialize;
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Deserialize)]
 struct List {
@@ -139,6 +139,66 @@ fn note(message: &str) -> TrayItem {
     TrayItem::action("", message).enabled(false)
 }
 
+fn check_for_updates(curl: &mut Command, current: &str) -> Result<Option<String>, &'static str> {
+    let output = curl
+        .args([
+            "--disable",
+            "--silent",
+            "--fail",
+            "--max-time",
+            "10",
+            "https://api.github.com/repos/nhaidaar/codex-switch/releases/latest",
+        ])
+        .output()
+        .map_err(|_| "Couldn’t contact GitHub.")?;
+    if !output.status.success() {
+        return Err("Couldn’t check GitHub. Please try again later.");
+    }
+    let release: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "Invalid release information.")?;
+    let latest = release["tag_name"]
+        .as_str()
+        .and_then(|tag| tag.strip_prefix('v'))
+        .ok_or("Invalid release tag.")?;
+    let version = |s: &str| -> Result<[u64; 3], &'static str> {
+        s.split('.')
+            .map(str::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Invalid version.")?
+            .try_into()
+            .map_err(|_| "Invalid version.")
+    };
+    Ok((version(latest)? > version(current)?).then(|| latest.to_owned()))
+}
+
+fn update_result(result: Result<Option<String>, &'static str>) -> (&'static str, TrayItem) {
+    match result {
+        Ok(Some(latest)) => (
+            "Update available",
+            TrayItem::action("release", format!("View Release · v{latest}")),
+        ),
+        Ok(None) => (
+            "Up to date",
+            note(concat!("Up to date · v", env!("CARGO_PKG_VERSION"))),
+        ),
+        Err(message) => ("Check failed", note(message)),
+    }
+}
+
+fn tray_menu(accounts: &[TrayItem], update: Option<&TrayItem>, checking: bool) -> Vec<TrayItem> {
+    let mut items = accounts.to_vec();
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::action("refresh", "Refresh Usage"));
+    if checking {
+        items.push(note("Checking for Updates…"));
+    } else {
+        items.extend(update.cloned());
+        items.push(TrayItem::action("updates", "Check for Updates…"));
+    }
+    items.push(TrayItem::action("quit", "Quit Codex Switch"));
+    items
+}
+
 fn list(cli: &mut Command, refresh: bool) -> Result<Vec<TrayItem>, &'static str> {
     let mode = if refresh { "--api" } else { "--skip-api" };
     let output = cli
@@ -176,6 +236,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (tx, events) = std::sync::mpsc::channel();
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Menu(id) if id == "quit" => handle.quit(),
+        TrayEvent::Menu(id) if id == "release" => handle.update(|_, tx| {
+            let _ = tx.open_url("https://github.com/nhaidaar/codex-switch/releases/latest");
+        }),
         TrayEvent::MenuOpened | TrayEvent::Menu(_) => {
             let _ = tx.send(event);
         }
@@ -185,10 +248,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Keep the CLI serial and off the AppKit thread, even while the menu is open.
     std::thread::spawn(move || {
         let mut show_result = false;
-        for event in events {
+        let mut items = Vec::new();
+        let mut update = None;
+        let mut title = "";
+        let mut pending = None;
+        while let Some(event) = pending.take().or_else(|| events.recv().ok()) {
             let mut warning = None;
             let mut refresh = false;
             if let TrayEvent::Menu(id) = event {
+                if id == "updates" {
+                    let started = Instant::now();
+                    tray.set_title("Checking…");
+                    tray.set_menu(tray_menu(&items, None, true));
+                    let (summary, row) = update_result(check_for_updates(
+                        &mut Command::new("/usr/bin/curl"),
+                        env!("CARGO_PKG_VERSION"),
+                    ));
+                    // AppKit can coalesce both titles while the native menu is closing.
+                    std::thread::sleep(
+                        Duration::from_millis(600).saturating_sub(started.elapsed()),
+                    );
+                    update = Some(row);
+                    tray.set_menu(tray_menu(&items, update.as_ref(), false));
+                    tray.set_title(summary);
+                    // Briefly show the result when the menu is closed, without delaying the next click.
+                    pending = events.recv_timeout(Duration::from_secs(3)).ok();
+                    tray.set_title(title);
+                    continue;
+                }
                 tray.set_title("…");
                 if let Some(key) = id.strip_prefix("switch:") {
                     tray.set_menu(vec![note("Switching account…")]);
@@ -204,18 +291,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let accounts = list(&mut Command::new(&cli), refresh);
             let failed = accounts.is_err() || warning.is_some();
-            let mut items = vec![note("Codex Switch")];
+            items = vec![note("Codex Switch")];
             if let Some(message) = warning {
                 items.push(note(message));
             }
             items.extend(accounts.unwrap_or_else(|message| vec![note(message)]));
-            items.extend([
-                TrayItem::Separator,
-                TrayItem::action("refresh", "Refresh Usage"),
-                TrayItem::action("quit", "Quit Codex Switch"),
-            ]);
-            tray.set_menu(items);
-            tray.set_title(if failed { "!" } else { "" });
+            tray.set_menu(tray_menu(&items, update.as_ref(), false));
+            title = if failed { "!" } else { "" };
+            tray.set_title(title);
             show_result = refresh || warning.is_some();
         }
     });

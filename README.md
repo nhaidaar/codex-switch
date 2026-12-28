@@ -30,6 +30,7 @@ After signing in, reopen the menu to save that account. Repeat for each account.
 ## Usage and switching
 
 - Opening the menu reads local usage. **Refresh Usage** requests fresh data for all accounts. A stale percentage is the last measurement before a reset.
+- **Check for Updates…** compares your installed version with the latest stable GitHub release. Progress and the result appear beside the menu bar icon. The result stays in the menu until your next check. If an update is available, choose **View Release** to download it. Installation is manual.
 - Switching changes the shared Codex credentials. [Daemon reloads or restarts](https://github.com/Loongphy/codex-auth/blob/main/docs/commands/switch.md) can interrupt active sessions. Finish your current turn first. Restart any client that still shows the old account.
 - The app stays in the menu bar until you quit. It does not add a login item.
 
@@ -42,7 +43,9 @@ cargo test --release --locked
 ./bundle.sh
 ```
 
-Find the DMG and its `.sha256` file in `target/`. The editable [SVG logo](assets/logo.svg) supplies the app icon and the menu bar glyph.
+Find the DMG and its `.sha256` file in `target/`. The [app icon](assets/logo.svg) and [menu bar glyph](assets/tray.svg) have separate SVG sources.
+
+Each push to `main` runs the [macOS workflow](.github/workflows/macos.yml). Download the Apple Silicon DMG and checksum from the workflow run’s artifacts. Publishing a GitHub release is a separate step.
 
 ## License
 

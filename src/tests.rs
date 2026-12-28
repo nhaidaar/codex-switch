@@ -109,3 +109,47 @@ fn local_refresh_without_new_data_identifies_cached_usage() {
         .enabled(false)]
     );
 }
+
+#[test]
+fn update_check_compares_release_numbers_numerically() {
+    let mut github = Command::new("/bin/sh");
+    github.args(["-c", r#"echo '{"tag_name":"v0.10.0"}'"#]);
+    assert_eq!(
+        check_for_updates(&mut github, "0.9.1"),
+        Ok(Some("0.10.0".to_owned()))
+    );
+}
+
+#[test]
+fn update_check_does_not_offer_the_same_or_an_older_release() {
+    for installed in ["1.1.0", "1.2.0"] {
+        let mut github = Command::new("/bin/sh");
+        github.args(["-c", r#"echo '{"tag_name":"v1.1.0"}'"#]);
+        assert_eq!(check_for_updates(&mut github, installed), Ok(None));
+    }
+}
+
+#[test]
+fn update_check_rejects_failed_requests_even_if_the_body_looks_valid() {
+    let mut github = Command::new("/bin/sh");
+    github.args(["-c", r#"echo '{"tag_name":"v1.0.0"}'; exit 28"#]);
+    assert!(check_for_updates(&mut github, "0.1.0").is_err());
+}
+
+#[test]
+fn completed_update_check_shows_the_installed_version_in_the_tray() {
+    let (title, item) = update_result(Ok(None));
+    assert_eq!(title, "Up to date");
+    assert_eq!(
+        item,
+        TrayItem::action("", format!("Up to date · v{}", env!("CARGO_PKG_VERSION"))).enabled(false)
+    );
+}
+
+#[test]
+fn checking_for_updates_disables_repeat_checks_and_keeps_quit_available() {
+    let items = tray_menu(&[], None, true);
+    assert!(items.contains(&TrayItem::action("", "Checking for Updates…").enabled(false)));
+    assert!(!items.contains(&TrayItem::action("updates", "Check for Updates…")));
+    assert!(items.contains(&TrayItem::action("quit", "Quit Codex Switch")));
+}
