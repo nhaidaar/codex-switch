@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux package
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --release
+      - run: ./bundle.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-switch-linux-x64
+          path: |
+            target/Codex-Switch-*.tar.gz
+            target/Codex-Switch-*.tar.gz.sha256
+          if-no-files-found: error
+
+  windows:
+    name: Windows package
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --release
+      - run: ./bundle.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-switch-windows-x64
+          path: |
+            target/Codex-Switch-*.zip
+            target/Codex-Switch-*.zip.sha256
+          if-no-files-found: error
