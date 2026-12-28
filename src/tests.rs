@@ -1,5 +1,41 @@
 use super::*;
 
+struct FakeCli {
+    args: Option<&'static [&'static str]>,
+    stdout: &'static [u8],
+    success: bool,
+}
+
+impl FakeCli {
+    fn new(args: &'static [&'static str], stdout: &'static [u8], success: bool) -> Self {
+        Self {
+            args: Some(args),
+            stdout,
+            success,
+        }
+    }
+
+    fn output(stdout: &'static [u8], success: bool) -> Self {
+        Self {
+            args: None,
+            stdout,
+            success,
+        }
+    }
+}
+
+impl Cli for FakeCli {
+    fn run(&mut self, args: &[&str]) -> io::Result<CliOutput> {
+        if let Some(expected) = self.args {
+            assert_eq!(args, expected);
+        }
+        Ok(CliOutput {
+            success: self.success,
+            stdout: self.stdout.to_vec(),
+        })
+    }
+}
+
 #[test]
 fn menu_marks_the_active_account_and_shows_remaining_usage() {
     let json = br#"{"schema_version":1,"command":"list","accounts":[
@@ -40,12 +76,11 @@ fn shows_workspace_and_marks_expired_usage_as_stale() {
 
 #[test]
 fn switching_sends_the_stable_key_and_reports_partial_success() {
-    let mut cli = std::process::Command::new("/bin/sh");
-    cli.args(["-c", r#"
-        [ "$#" = 3 ] && [ "$1" = switch ] && [ "$2" = "user::acct" ] && [ "$3" = --json ] || exit 2
-        echo '{"schema_version":1,"command":"switch","switched_to":{"account_key":"user::acct"},"daemon":"restart_failed"}'
-        exit 1
-    "#, "codex-auth"]);
+    let mut cli = FakeCli::new(
+        &["switch", "user::acct", "--json"],
+        br#"{"schema_version":1,"command":"switch","switched_to":{"account_key":"user::acct"},"daemon":"restart_failed"}"#,
+        false,
+    );
     assert_eq!(
         switch(&mut cli, "user::acct"),
         Err("Account changed. Restart Codex to apply it.")
@@ -73,15 +108,11 @@ fn refresh_failure_is_visible_and_keeps_the_account_selectable() {
 
 #[test]
 fn local_menu_load_explains_how_to_add_the_first_account() {
-    let mut cli = Command::new("/bin/sh");
-    cli.args([
-        "-c",
-        r#"
-        [ "$*" = "list --skip-api --json" ] || exit 2
-        echo '{"schema_version":1,"command":"list","accounts":[]}'
-    "#,
-        "codex-auth",
-    ]);
+    let mut cli = FakeCli::new(
+        &["list", "--skip-api", "--json"],
+        br#"{"schema_version":1,"command":"list","accounts":[]}"#,
+        true,
+    );
     let items = list(&mut cli, false).unwrap();
     assert_eq!(
         items,
@@ -112,8 +143,7 @@ fn local_refresh_without_new_data_identifies_cached_usage() {
 
 #[test]
 fn update_check_compares_release_numbers_numerically() {
-    let mut github = Command::new("/bin/sh");
-    github.args(["-c", r#"echo '{"tag_name":"v0.10.0"}'"#]);
+    let mut github = FakeCli::output(br#"{"tag_name":"v0.10.0"}"#, true);
     assert_eq!(
         check_for_updates(&mut github, "0.9.1"),
         Ok(Some("0.10.0".to_owned()))
@@ -123,16 +153,14 @@ fn update_check_compares_release_numbers_numerically() {
 #[test]
 fn update_check_does_not_offer_the_same_or_an_older_release() {
     for installed in ["1.1.0", "1.2.0"] {
-        let mut github = Command::new("/bin/sh");
-        github.args(["-c", r#"echo '{"tag_name":"v1.1.0"}'"#]);
+        let mut github = FakeCli::output(br#"{"tag_name":"v1.1.0"}"#, true);
         assert_eq!(check_for_updates(&mut github, installed), Ok(None));
     }
 }
 
 #[test]
 fn update_check_rejects_failed_requests_even_if_the_body_looks_valid() {
-    let mut github = Command::new("/bin/sh");
-    github.args(["-c", r#"echo '{"tag_name":"v1.0.0"}'; exit 28"#]);
+    let mut github = FakeCli::output(br#"{"tag_name":"v1.0.0"}"#, false);
     assert!(check_for_updates(&mut github, "0.1.0").is_err());
 }
 

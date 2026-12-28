@@ -1,7 +1,79 @@
-use rune::{App, AppSpec, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+use rune::{App, AppSpec, Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use serde::Deserialize;
+use std::io;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
+
+struct CliOutput {
+    success: bool,
+    stdout: Vec<u8>,
+}
+
+trait Cli {
+    fn run(&mut self, args: &[&str]) -> io::Result<CliOutput>;
+}
+
+impl Cli for Command {
+    fn run(&mut self, args: &[&str]) -> io::Result<CliOutput> {
+        let output = Command::output(self.args(args))?;
+        Ok(CliOutput {
+            success: output.status.success(),
+            stdout: output.stdout,
+        })
+    }
+}
+
+fn command(cli: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = Command::new(cli);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(cli)
+    }
+}
+
+fn helper_name() -> &'static str {
+    if cfg!(windows) {
+        "codex-auth.exe"
+    } else {
+        "codex-auth"
+    }
+}
+
+fn curl_command() -> Command {
+    #[cfg(target_os = "macos")]
+    let curl = Path::new("/usr/bin/curl");
+    #[cfg(not(target_os = "macos"))]
+    let curl = Path::new("curl");
+    command(curl)
+}
+
+fn tray_icon() -> Result<TrayIcon, TrayError> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(TrayIcon::from_png(include_bytes!("../assets/tray.png"))?
+            .template(true)
+            .point_size(19.0, 19.0))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        const COLOR_PNG: &[u8] = include_bytes!("../assets/tray-color.png");
+        let mut icon = TrayIcon::from_png(COLOR_PNG)?;
+        for size in [16, 20, 24, 32, 48] {
+            icon = icon.with_representation(TrayIcon::from_png_resized(COLOR_PNG, size)?);
+        }
+        Ok(icon)
+    }
+}
 
 #[derive(Deserialize)]
 struct List {
@@ -112,13 +184,12 @@ fn account_items(json: &[u8]) -> Result<Vec<TrayItem>, &'static str> {
     Ok(items)
 }
 
-fn switch(cli: &mut Command, key: &str) -> Result<(), &'static str> {
+fn switch(cli: &mut impl Cli, key: &str) -> Result<(), &'static str> {
     if key.is_empty() || key.starts_with('-') {
         return Err("Invalid account key");
     }
     let output = cli
-        .args(["switch", key, "--json"])
-        .output()
+        .run(&["switch", key, "--json"])
         .map_err(|_| "Couldn’t start codex-auth")?;
     let reply: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| "Couldn’t confirm the switch. Check the active account.")?;
@@ -129,7 +200,7 @@ fn switch(cli: &mut Command, key: &str) -> Result<(), &'static str> {
         return Err("Couldn’t confirm the switch. Check the active account.");
     }
     match reply["daemon"].as_str() {
-        Some("reloaded" | "restarted" | "not_running") if output.status.success() => Ok(()),
+        Some("reloaded" | "restarted" | "not_running") if output.success => Ok(()),
         Some("deferred") => Err("Account changed. Restart Codex after the current turn."),
         _ => Err("Account changed. Restart Codex to apply it."),
     }
@@ -139,9 +210,9 @@ fn note(message: &str) -> TrayItem {
     TrayItem::action("", message).enabled(false)
 }
 
-fn check_for_updates(curl: &mut Command, current: &str) -> Result<Option<String>, &'static str> {
+fn check_for_updates(curl: &mut impl Cli, current: &str) -> Result<Option<String>, &'static str> {
     let output = curl
-        .args([
+        .run(&[
             "--disable",
             "--silent",
             "--fail",
@@ -149,9 +220,8 @@ fn check_for_updates(curl: &mut Command, current: &str) -> Result<Option<String>
             "10",
             "https://api.github.com/repos/nhaidaar/codex-switch/releases/latest",
         ])
-        .output()
         .map_err(|_| "Couldn’t contact GitHub.")?;
-    if !output.status.success() {
+    if !output.success {
         return Err("Couldn’t check GitHub. Please try again later.");
     }
     let release: serde_json::Value =
@@ -199,13 +269,12 @@ fn tray_menu(accounts: &[TrayItem], update: Option<&TrayItem>, checking: bool) -
     items
 }
 
-fn list(cli: &mut Command, refresh: bool) -> Result<Vec<TrayItem>, &'static str> {
+fn list(cli: &mut impl Cli, refresh: bool) -> Result<Vec<TrayItem>, &'static str> {
     let mode = if refresh { "--api" } else { "--skip-api" };
     let output = cli
-        .args(["list", mode, "--json"])
-        .output()
+        .run(&["list", mode, "--json"])
         .map_err(|_| "Couldn’t start codex-auth")?;
-    if !output.status.success() {
+    if !output.success {
         return Err("Couldn’t load accounts. Check your Codex home directory.");
     }
     let mut items = account_items(&output.stdout)?;
@@ -216,7 +285,7 @@ fn list(cli: &mut Command, refresh: bool) -> Result<Vec<TrayItem>, &'static str>
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = std::env::current_exe()?.with_file_name("codex-auth");
+    let cli = std::env::current_exe()?.with_file_name(helper_name());
     let app = App::new(AppSpec::new(
         "Codex Switch",
         (1.0, 1.0),
@@ -226,9 +295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .accessory()
     .windowless();
     let handle = app.handle();
-    let icon = TrayIcon::from_png(include_bytes!("../assets/tray.png"))?
-        .template(true)
-        .point_size(19.0, 19.0);
+    let icon = tray_icon()?;
     let spec = TraySpec::new("io.github.nhaidaar.codex-switch", "Codex Switch", icon)
         .tooltip("Codex Switch")
         .menu_on_primary_click(true)
@@ -245,7 +312,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     })?;
 
-    // Keep the CLI serial and off the AppKit thread, even while the menu is open.
+    // Keep the CLI serial and off the main (macOS) or tray (Linux/Windows) thread,
+    // even while the menu is open.
     std::thread::spawn(move || {
         let mut show_result = false;
         let mut items = Vec::new();
@@ -261,7 +329,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tray.set_title("Checking…");
                     tray.set_menu(tray_menu(&items, None, true));
                     let (summary, row) = update_result(check_for_updates(
-                        &mut Command::new("/usr/bin/curl"),
+                        &mut curl_command(),
                         env!("CARGO_PKG_VERSION"),
                     ));
                     // AppKit can coalesce both titles while the native menu is closing.
@@ -279,7 +347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tray.set_title("…");
                 if let Some(key) = id.strip_prefix("switch:") {
                     tray.set_menu(vec![note("Switching account…")]);
-                    warning = switch(&mut Command::new(&cli), key).err();
+                    warning = switch(&mut command(&cli), key).err();
                 } else if id == "refresh" {
                     tray.set_menu(vec![note("Refreshing usage…")]);
                     refresh = true;
@@ -289,7 +357,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 show_result = false;
                 continue;
             }
-            let accounts = list(&mut Command::new(&cli), refresh);
+            let accounts = list(&mut command(&cli), refresh);
             let failed = accounts.is_err() || warning.is_some();
             items = vec![note("Codex Switch")];
             if let Some(message) = warning {
