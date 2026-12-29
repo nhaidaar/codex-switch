@@ -1,6 +1,6 @@
 [package]
 name = "codex-switch"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -18,3 +18,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "7b55da265c7df9384542b
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "7b55da265c7df9384542bc659b5e9adbc7604bfa", default-features = false, features = ["dx12-backend"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", default-features = false }

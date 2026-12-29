@@ -1,11 +1,13 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod login;
+use login::{Login, run_login};
 
 use rune::{App, AppSpec, Tray, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec};
 use serde::Deserialize;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 struct CliOutput {
     success: bool,
@@ -16,28 +18,42 @@ trait Cli {
     fn run(&mut self, args: &[&str]) -> io::Result<CliOutput>;
 }
 
-impl Cli for Command {
-    fn run(&mut self, args: &[&str]) -> io::Result<CliOutput> {
-        let output = Command::output(self.args(args))?;
-        Ok(CliOutput {
-            success: output.status.success(),
-            stdout: output.stdout,
-        })
-    }
-}
-
-fn command(cli: &Path) -> Command {
+fn command(path: &Path) -> Command {
+    let command = Command::new(path);
+    #[cfg(any(windows, target_os = "macos"))]
+    let mut command = command;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = Command::new(cli);
         command.creation_flags(CREATE_NO_WINDOW);
-        command
     }
-    #[cfg(not(windows))]
-    {
-        Command::new(cli)
+    #[cfg(target_os = "macos")]
+    if path.ends_with(helper_name()) {
+        // Finder launches apps without the usual shell PATH.
+        let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let mut dirs: Vec<_> = std::env::split_paths(&path).collect();
+        if let Some(home) = std::env::home_dir() {
+            dirs.push(home.join(".local/bin"));
+        }
+        dirs.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ]);
+        if let Ok(path) = std::env::join_paths(dirs) {
+            command.env("PATH", path);
+        }
+    }
+    command
+}
+
+impl Cli for PathBuf {
+    fn run(&mut self, args: &[&str]) -> io::Result<CliOutput> {
+        let output = command(self).args(args).output()?;
+        Ok(CliOutput {
+            success: output.status.success(),
+            stdout: output.stdout,
+        })
     }
 }
 
@@ -49,25 +65,24 @@ fn helper_name() -> &'static str {
     }
 }
 
-fn curl_command() -> Command {
-    #[cfg(target_os = "macos")]
-    let curl = Path::new("/usr/bin/curl");
-    #[cfg(not(target_os = "macos"))]
-    let curl = Path::new("curl");
-    command(curl)
+fn curl_path() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        "/usr/bin/curl".into()
+    } else {
+        "curl".into()
+    }
 }
 
 fn tray_icon() -> Result<TrayIcon, TrayError> {
+    const COLOR_PNG: &[u8] = include_bytes!("../assets/tray-color.png");
+    let icon = TrayIcon::from_png(COLOR_PNG)?;
     #[cfg(target_os = "macos")]
     {
-        Ok(TrayIcon::from_png(include_bytes!("../assets/tray.png"))?
-            .template(true)
-            .point_size(19.0, 19.0))
+        Ok(icon.point_size(19.0, 19.0))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        const COLOR_PNG: &[u8] = include_bytes!("../assets/tray-color.png");
-        let mut icon = TrayIcon::from_png(COLOR_PNG)?;
+        let mut icon = icon;
         for size in [16, 20, 24, 32, 48] {
             icon = icon.with_representation(TrayIcon::from_png_resized(COLOR_PNG, size)?);
         }
@@ -79,6 +94,7 @@ fn tray_icon() -> Result<TrayIcon, TrayError> {
 struct List {
     schema_version: u32,
     command: String,
+    active_account_key: Option<String>,
     accounts: Vec<Account>,
 }
 
@@ -114,11 +130,24 @@ struct Window {
     window_minutes: Option<i64>,
 }
 
-fn account_items(json: &[u8]) -> Result<Vec<TrayItem>, &'static str> {
-    let list: List = serde_json::from_slice(json).map_err(|_| "Couldn’t read accounts")?;
+fn load_accounts(cli: &mut impl Cli, refresh: bool) -> Result<List, &'static str> {
+    let mode = if refresh { "--api" } else { "--skip-api" };
+    let output = cli
+        .run(&["list", mode, "--json"])
+        .map_err(|_| "Couldn’t start codex-auth")?;
+    if !output.success {
+        return Err("Couldn’t load accounts. Check your Codex home directory.");
+    }
+    let list: List =
+        serde_json::from_slice(&output.stdout).map_err(|_| "Couldn’t read accounts")?;
     if list.schema_version != 1 || list.command != "list" {
         return Err("Incompatible codex-auth version");
     }
+    Ok(list)
+}
+
+fn list(cli: &mut impl Cli, refresh: bool) -> Result<Vec<TrayItem>, &'static str> {
+    let list = load_accounts(cli, refresh)?;
     let now = SystemTime::UNIX_EPOCH
         .elapsed()
         .unwrap_or_default()
@@ -181,7 +210,31 @@ fn account_items(json: &[u8]) -> Result<Vec<TrayItem>, &'static str> {
             .enabled(!account.active),
         );
     }
+    if items.is_empty() {
+        items.push(note("No saved accounts"));
+    }
     Ok(items)
+}
+
+fn login_menu() -> Vec<TrayItem> {
+    vec![
+        note("Finish signing in through your browser…"),
+        TrayItem::action("cancel", "Cancel Login"),
+        TrayItem::action("quit-login", "Quit Codex Switch"),
+    ]
+}
+
+fn switch_after_login(cli: &mut impl Cli) -> Result<(), &'static str> {
+    let list = load_accounts(cli, false)?;
+    let key = list
+        .active_account_key
+        .filter(|key| {
+            list.accounts
+                .iter()
+                .any(|a| a.active && a.account_key == *key)
+        })
+        .ok_or("Couldn’t identify the signed-in account.")?;
+    switch(cli, &key)
 }
 
 fn switch(cli: &mut impl Cli, key: &str) -> Result<(), &'static str> {
@@ -241,51 +294,39 @@ fn check_for_updates(curl: &mut impl Cli, current: &str) -> Result<Option<String
     Ok((version(latest)? > version(current)?).then(|| latest.to_owned()))
 }
 
-fn update_result(result: Result<Option<String>, &'static str>) -> (&'static str, TrayItem) {
+fn update_result(result: Result<Option<String>, &'static str>) -> TrayItem {
     match result {
-        Ok(Some(latest)) => (
-            "Update available",
-            TrayItem::action("release", format!("View Release · v{latest}")),
-        ),
-        Ok(None) => (
-            "Up to date",
-            note(concat!("Up to date · v", env!("CARGO_PKG_VERSION"))),
-        ),
-        Err(message) => ("Check failed", note(message)),
+        Ok(Some(latest)) => TrayItem::action("release", format!("View Release · v{latest}")),
+        Ok(None) => note(concat!("Up to date · v", env!("CARGO_PKG_VERSION"))),
+        Err(message) => note(message),
     }
 }
 
-fn tray_menu(accounts: &[TrayItem], update: Option<&TrayItem>, checking: bool) -> Vec<TrayItem> {
+fn tray_menu(
+    accounts: &[TrayItem],
+    update: Option<&TrayItem>,
+    busy: Option<&str>,
+) -> Vec<TrayItem> {
     let mut items = accounts.to_vec();
     items.push(TrayItem::Separator);
-    items.push(TrayItem::action("refresh", "Refresh Usage"));
-    if checking {
+    items.push(TrayItem::action("login", "Add Account…"));
+    items.push(if busy == Some("refresh") {
+        note("Refreshing usage…")
+    } else {
+        TrayItem::action("refresh", "Refresh Usage")
+    });
+    if busy == Some("updates") {
         items.push(note("Checking for Updates…"));
     } else {
-        items.extend(update.cloned());
         items.push(TrayItem::action("updates", "Check for Updates…"));
+        items.extend(update.cloned());
     }
     items.push(TrayItem::action("quit", "Quit Codex Switch"));
     items
 }
 
-fn list(cli: &mut impl Cli, refresh: bool) -> Result<Vec<TrayItem>, &'static str> {
-    let mode = if refresh { "--api" } else { "--skip-api" };
-    let output = cli
-        .run(&["list", mode, "--json"])
-        .map_err(|_| "Couldn’t start codex-auth")?;
-    if !output.success {
-        return Err("Couldn’t load accounts. Check your Codex home directory.");
-    }
-    let mut items = account_items(&output.stdout)?;
-    if items.is_empty() {
-        items.push(note("Sign in with codex login, then reopen this menu."));
-    }
-    Ok(items)
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = std::env::current_exe()?.with_file_name(helper_name());
+    let mut cli = std::env::current_exe()?.with_file_name(helper_name());
     let app = App::new(AppSpec::new(
         "Codex Switch",
         (1.0, 1.0),
@@ -294,7 +335,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ))
     .accessory()
     .windowless();
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn installMenuButtons();
+        }
+        // SAFETY: AppKit observers are installed once on the main thread before tray creation.
+        unsafe { installMenuButtons() };
+    }
     let handle = app.handle();
+    let login_handle = handle.clone();
     let icon = tray_icon()?;
     let spec = TraySpec::new("io.github.nhaidaar.codex-switch", "Codex Switch", icon)
         .tooltip("Codex Switch")
@@ -318,55 +368,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut show_result = false;
         let mut items = Vec::new();
         let mut update = None;
-        let mut title = "";
-        let mut pending = None;
-        while let Some(event) = pending.take().or_else(|| events.recv().ok()) {
+        while let Ok(event) = events.recv() {
             let mut warning = None;
             let mut refresh = false;
             if let TrayEvent::Menu(id) = event {
                 if id == "updates" {
-                    let started = Instant::now();
-                    tray.set_title("Checking…");
-                    tray.set_menu(tray_menu(&items, None, true));
-                    let (summary, row) = update_result(check_for_updates(
-                        &mut curl_command(),
+                    tray.set_menu(tray_menu(&items, None, Some("updates")));
+                    update = Some(update_result(check_for_updates(
+                        &mut curl_path(),
                         env!("CARGO_PKG_VERSION"),
-                    ));
-                    // AppKit can coalesce both titles while the native menu is closing.
-                    std::thread::sleep(
-                        Duration::from_millis(600).saturating_sub(started.elapsed()),
-                    );
-                    update = Some(row);
-                    tray.set_menu(tray_menu(&items, update.as_ref(), false));
-                    tray.set_title(summary);
-                    // Briefly show the result when the menu is closed, without delaying the next click.
-                    pending = events.recv_timeout(Duration::from_secs(3)).ok();
-                    tray.set_title(title);
+                    )));
+                    tray.set_menu(tray_menu(&items, update.as_ref(), None));
                     continue;
                 }
-                tray.set_title("…");
                 if let Some(key) = id.strip_prefix("switch:") {
                     tray.set_menu(vec![note("Switching account…")]);
-                    warning = switch(&mut command(&cli), key).err();
+                    warning = switch(&mut cli, key).err();
+                } else if id == "login" {
+                    tray.set_menu(login_menu());
+                    match run_login(&mut command(&cli), &events, Duration::from_secs(300)) {
+                        Ok(Login::SignedIn) => {
+                            tray.set_menu(vec![note("Switching account…")]);
+                            warning = switch_after_login(&mut cli).err();
+                        }
+                        Ok(Login::Cancelled) => {}
+                        Ok(Login::Quit) => {
+                            login_handle.quit();
+                            return;
+                        }
+                        Err(message) => warning = Some(message),
+                    }
+                } else if id == "quit-login" {
+                    login_handle.quit();
+                    return;
                 } else if id == "refresh" {
-                    tray.set_menu(vec![note("Refreshing usage…")]);
+                    tray.set_menu(tray_menu(&items, update.as_ref(), Some("refresh")));
                     refresh = true;
                 }
             } else if show_result {
-                // A menu selection closes the menu. Show its result on the next click.
+                // Preserve warnings and fresh usage if the menu closed during the request.
                 show_result = false;
                 continue;
             }
-            let accounts = list(&mut command(&cli), refresh);
-            let failed = accounts.is_err() || warning.is_some();
+            let accounts = list(&mut cli, refresh);
             items = vec![note("Codex Switch")];
             if let Some(message) = warning {
                 items.push(note(message));
             }
             items.extend(accounts.unwrap_or_else(|message| vec![note(message)]));
-            tray.set_menu(tray_menu(&items, update.as_ref(), false));
-            title = if failed { "!" } else { "" };
-            tray.set_title(title);
+            tray.set_menu(tray_menu(&items, update.as_ref(), None));
             show_result = refresh || warning.is_some();
         }
     });

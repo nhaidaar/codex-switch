@@ -36,6 +36,10 @@ impl Cli for FakeCli {
     }
 }
 
+fn account_items(json: &'static [u8]) -> Result<Vec<TrayItem>, &'static str> {
+    list(&mut FakeCli::output(json, true), false)
+}
+
 #[test]
 fn menu_marks_the_active_account_and_shows_remaining_usage() {
     let json = br#"{"schema_version":1,"command":"list","accounts":[
@@ -107,17 +111,19 @@ fn refresh_failure_is_visible_and_keeps_the_account_selectable() {
 }
 
 #[test]
-fn local_menu_load_explains_how_to_add_the_first_account() {
+fn tray_offers_login_with_or_without_saved_accounts() {
     let mut cli = FakeCli::new(
         &["list", "--skip-api", "--json"],
         br#"{"schema_version":1,"command":"list","accounts":[]}"#,
         true,
     );
     let items = list(&mut cli, false).unwrap();
-    assert_eq!(
-        items,
-        [TrayItem::action("", "Sign in with codex login, then reopen this menu.").enabled(false)]
-    );
+    assert_eq!(items, [note("No saved accounts")]);
+    for accounts in [items, vec![TrayItem::check("switch:user::a", "Work", true)]] {
+        assert!(
+            tray_menu(&accounts, None, None).contains(&TrayItem::action("login", "Add Account…"))
+        );
+    }
 }
 
 #[test]
@@ -166,8 +172,7 @@ fn update_check_rejects_failed_requests_even_if_the_body_looks_valid() {
 
 #[test]
 fn completed_update_check_shows_the_installed_version_in_the_tray() {
-    let (title, item) = update_result(Ok(None));
-    assert_eq!(title, "Up to date");
+    let item = update_result(Ok(None));
     assert_eq!(
         item,
         TrayItem::action("", format!("Up to date · v{}", env!("CARGO_PKG_VERSION"))).enabled(false)
@@ -176,8 +181,146 @@ fn completed_update_check_shows_the_installed_version_in_the_tray() {
 
 #[test]
 fn checking_for_updates_disables_repeat_checks_and_keeps_quit_available() {
-    let items = tray_menu(&[], None, true);
+    let items = tray_menu(&[], None, Some("updates"));
     assert!(items.contains(&TrayItem::action("", "Checking for Updates…").enabled(false)));
     assert!(!items.contains(&TrayItem::action("updates", "Check for Updates…")));
+    assert!(items.contains(&TrayItem::action("quit", "Quit Codex Switch")));
+}
+
+impl Cli for std::vec::IntoIter<FakeCli> {
+    fn run(&mut self, args: &[&str]) -> io::Result<CliOutput> {
+        self.next().expect("unexpected command").run(args)
+    }
+}
+
+#[test]
+fn login_switches_to_the_active_key_even_when_it_is_not_the_last_account() {
+    let mut cli = vec![
+        FakeCli::new(
+            &["list", "--skip-api", "--json"],
+            br#"{"schema_version":1,"command":"list","active_account_key":"user::new","accounts":[
+                {"account_key":"user::new","email":"a@example.org","active":true,"usage":{}},
+                {"account_key":"user::old","email":"a@example.org","active":false,"usage":{}}
+            ]}"#,
+            true,
+        ),
+        FakeCli::new(
+            &["switch", "user::new", "--json"],
+            br#"{"schema_version":1,"command":"switch","switched_to":{"account_key":"user::new"},"daemon":"reloaded"}"#,
+            true,
+        ),
+    ].into_iter();
+    assert_eq!(switch_after_login(&mut cli), Ok(()));
+    assert_eq!(cli.len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_login_does_not_switch_to_the_previous_account() {
+    let (_tx, events) = std::sync::mpsc::channel();
+    let mut command = Command::new("sh");
+    command.args(["-c", "exit 1"]);
+    assert!(run_login(&mut command, &events, Duration::from_secs(2)).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_uses_the_color_icon_without_template_tinting() {
+    assert_eq!(
+        tray_icon().unwrap(),
+        TrayIcon::from_png(include_bytes!("../assets/tray-color.png"))
+            .unwrap()
+            .point_size(19.0, 19.0)
+    );
+}
+
+#[test]
+fn login_does_not_switch_if_the_active_key_is_stale() {
+    let mut cli = vec![FakeCli::output(
+        br#"{"schema_version":1,"command":"list","active_account_key":"user::old","accounts":[
+                {"account_key":"user::new","email":"a@example.org","active":true,"usage":{}}
+            ]}"#,
+        true,
+    )]
+    .into_iter();
+    assert!(switch_after_login(&mut cli).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_login_stops_the_helper_and_its_child() {
+    let (tx, events) = std::sync::mpsc::channel();
+    let path = std::env::temp_dir().join(format!("codex-switch-{}-child", std::process::id()));
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "sleep 10 & echo $! > \"$1\"; wait", "sh"])
+        .arg(&path);
+    let cancel = std::thread::spawn(move || {
+        for _ in 0..100 {
+            if let Ok(pid) = std::fs::read_to_string(&path)
+                && let Ok(pid) = pid.trim().parse::<i32>()
+            {
+                std::fs::remove_file(&path).unwrap();
+                tx.send(TrayEvent::MenuOpened).unwrap();
+                tx.send(TrayEvent::Menu("cancel".into())).unwrap();
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("login did not start");
+    });
+    assert_eq!(
+        run_login(&mut command, &events, Duration::from_secs(3)),
+        Ok(Login::Cancelled)
+    );
+    let pid = cancel.join().unwrap();
+    for _ in 0..100 {
+        if !Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("login subprocess still running");
+}
+
+#[cfg(unix)]
+#[test]
+fn abandoned_login_times_out_even_if_the_menu_is_reopened() {
+    let (tx, events) = std::sync::mpsc::channel();
+    tx.send(TrayEvent::MenuOpened).unwrap();
+    let mut command = Command::new("sh");
+    command.args(["-c", "sleep 1"]);
+    assert_eq!(
+        run_login(&mut command, &events, Duration::from_millis(50)),
+        Err("Sign-in timed out. Try Add Account again.")
+    );
+}
+
+#[test]
+fn pending_login_offers_cancel_and_quit() {
+    let items = login_menu();
+    assert!(items.contains(&TrayItem::action("cancel", "Cancel Login")));
+    assert!(items.contains(&TrayItem::action("quit-login", "Quit Codex Switch")));
+}
+
+#[test]
+fn refreshing_keeps_accounts_and_results_in_the_open_menu() {
+    let account = TrayItem::check("switch:u::a", "Work", true).enabled(false);
+    let result = note("Up to date");
+    let items = tray_menu(
+        std::slice::from_ref(&account),
+        Some(&result),
+        Some("refresh"),
+    );
+    assert!(items.contains(&account));
+    assert!(items.contains(&note("Refreshing usage…")));
+    assert!(items.contains(&result));
+    assert!(!items.contains(&TrayItem::action("refresh", "Refresh Usage")));
     assert!(items.contains(&TrayItem::action("quit", "Quit Codex Switch")));
 }

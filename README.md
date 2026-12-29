@@ -10,7 +10,7 @@ Switch between saved Codex accounts from the macOS menu bar, Linux system tray, 
 
 ### macOS
 
-1. Open the DMG and drag **Codex Switch** to **Applications**.
+1. Open the DMG for your Mac (`arm64` for Apple Silicon or `x86_64` for Intel) and drag **Codex Switch** to **Applications**.
 2. Open **Codex Switch** from Applications. Look for the `>_` icon in the menu bar.
 3. Click the icon. The checkmark shows the active account. Choose another account to switch.
 
@@ -38,18 +38,18 @@ You don’t need to install `codex-auth`, Node.js, or Rust to run the app. Codex
 
 ## Add accounts
 
-If you’re already signed in, open the menu to save the current account. To add another account, use the [Codex CLI](https://developers.openai.com/codex/cli/) in a terminal.
+If you’re already signed in, open the menu to save the current account. To add another, install the [Codex CLI](https://developers.openai.com/codex/cli/) and choose **Add Account…** in the tray. Finish signing in through your browser. Codex Switch runs `codex-auth login` and then `codex-auth switch` for the signed-in account so running Codex sessions can pick up the change.
 
-```sh
-codex login
-```
+To stop a pending sign-in, reopen the tray and choose **Cancel Login**. Sign-in stops automatically after five minutes. You can close the browser tab afterward.
 
-After signing in, reopen the menu to save that account. Repeat for each account. You can also run the bundled helper directly with `"/Applications/Codex Switch.app/Contents/MacOS/codex-auth" login` on macOS, `./codex-auth login` on Linux, or `.\codex-auth.exe login` on Windows, which calls the Codex CLI and saves the account.
+The tray app needs to find `codex` on its `PATH`. On macOS it also checks `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Finish active turns before signing in or switching.
+
+If you run `codex-auth login` yourself in a terminal, follow it with `codex-auth switch <account-key>` to update a running Codex daemon. Only **Add Account…** runs both steps automatically.
 
 ## Usage and switching
 
 - Opening the menu reads local usage. **Refresh Usage** requests fresh data for all accounts. A stale percentage is the last measurement before a reset.
-- **Check for Updates…** compares your installed version with the latest stable GitHub release. Progress and the result appear in the menu, and on macOS beside the menu bar icon. The result stays in the menu until your next check. If an update is available, choose **View Release** to download it. Installation is manual.
+- **Check for Updates…** compares your installed version with the latest stable GitHub release. On macOS, **Refresh Usage** and **Check for Updates…** keep the menu open and show progress and results there. The update result stays in the menu until your next check. If an update is available, choose **View Release** to download it. Installation is manual.
 - Switching changes the shared Codex credentials. [Daemon reloads or restarts](https://github.com/Loongphy/codex-auth/blob/main/docs/commands/switch.md) can interrupt active sessions. Finish your current turn first. Restart any client that still shows the old account.
 - The app stays in the menu bar or system tray until you quit. It does not add a login item.
 
@@ -84,9 +84,13 @@ cargo test --release --locked
 .\bundle.ps1
 ```
 
-Find the package and its `.sha256` file in `target/`: a DMG on macOS, a `.tar.gz` on Linux, and a `.zip` on Windows. The [app icon](assets/logo.svg) and [menu bar glyph](assets/tray.svg) have separate SVG sources.
+Find the package and its `.sha256` file in `target/`. The package is a DMG on macOS, a `.tar.gz` on Linux, and a `.zip` on Windows. The tray uses [tray-color.png](assets/tray-color.png) on all platforms.
 
-Each push to `main` runs the [macOS workflow](.github/workflows/macos.yml), while the [CI workflow](.github/workflows/ci.yml) tests and packages Linux and Windows on pushes and pull requests. Download the platform package and checksum from the workflow run’s artifacts. Publishing a GitHub release is a separate step.
+## Releases
+
+[CI](.github/workflows/ci.yml) tests and packages macOS (Apple Silicon and Intel), Linux x64 and Windows x64. Each run keeps the packages and checksums as artifacts.
+
+To publish a new version, bump the version in `Cargo.toml` and `Cargo.lock` and add a matching `## vX.Y.Z` section with bullet points to [CHANGELOG.md](CHANGELOG.md). On a push to `main`, CI verifies all four packages and publishes a GitHub release with that section and the downloads. Existing releases are left unchanged.
 
 ## License
 
