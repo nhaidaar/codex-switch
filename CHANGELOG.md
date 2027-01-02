@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.3
+
+- See how much of each account’s 5-hour and weekly limits remains and how long until each resets. On macOS, both limits appear under the account name in the same clickable row.
+- Choose **Remove Account** to remove an inactive sign-in from this device. Confirm the email to finish or choose **Cancel**. To remove the active account, switch to another account first.
+
 ## v0.1.2
 
 ### Added

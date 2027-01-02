@@ -146,44 +146,64 @@ fn load_accounts(cli: &mut impl Cli, refresh: bool) -> Result<List, &'static str
     Ok(list)
 }
 
-fn list(cli: &mut impl Cli, refresh: bool) -> Result<Vec<TrayItem>, &'static str> {
-    let list = load_accounts(cli, refresh)?;
-    let now = SystemTime::UNIX_EPOCH
-        .elapsed()
-        .unwrap_or_default()
-        .as_secs() as i64;
+fn reset_time(seconds: i64) -> String {
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    match seconds {
+        ..60 => "<1m".into(),
+        60..3600 => format!("{minutes}m"),
+        3600..86400 => format!("{hours}h {}m", minutes % 60),
+        _ => format!("{}d {}h", hours / 24, hours % 24),
+    }
+}
+
+impl Account {
+    fn label(&self) -> String {
+        match (&self.alias, &self.account_name) {
+            (Some(alias), _) => alias.clone(),
+            (_, Some(name)) => format!("{name} ({})", self.email),
+            _ => self.email.clone(),
+        }
+        .replace(['\r', '\n'], " ")
+    }
+
+    fn removable(&self, list: &List) -> bool {
+        !self.active
+            && list.active_account_key.as_deref() != Some(&self.account_key)
+            && !self.account_key.is_empty()
+            && !self.account_key.starts_with('-')
+    }
+}
+
+fn account_rows(list: &List, now: i64) -> Vec<TrayItem> {
     let mut items = Vec::new();
-    for account in list.accounts {
-        let mut label = match (account.alias, account.account_name) {
-            (Some(alias), _) => alias,
-            (_, Some(name)) => format!("{name} ({})", account.email),
-            _ => account.email,
-        };
-        if let Some(mut plan) = account.plan {
+    for account in &list.accounts {
+        let mut label = account.label();
+        if let Some(mut plan) = account.plan.clone() {
             if let Some(first) = plan.get_mut(..1) {
                 first.make_ascii_uppercase();
             }
             label.push_str(&format!("  ·  {plan}"));
         }
-        let has_usage = account.usage.primary.is_some() || account.usage.secondary.is_some();
-        let mut separator = "  —  ";
-        for window in [account.usage.primary, account.usage.secondary]
+        let mut details = Vec::new();
+        for window in [&account.usage.primary, &account.usage.secondary]
             .into_iter()
             .flatten()
         {
             let period = match window.window_minutes {
-                Some(300) => "5h ".to_owned(),
-                Some(10080) => "7d ".to_owned(),
-                Some(n) => format!("{n}m "),
+                Some(300) => "5h  ".to_owned(),
+                Some(10080) => "Weekly  ".to_owned(),
+                Some(n) => format!("{n}m  "),
                 None => String::new(),
             };
             let left = (100.0 - window.used_percent).clamp(0.0, 100.0);
-            label.push_str(&format!("{separator}{period}{left:.0}% left"));
-            if window.resets_at.is_none_or(|reset| reset <= now) {
-                label.push_str(" (stale)");
-            }
-            separator = "  ·  ";
+            let reset = match window.resets_at {
+                Some(at) if at > now => format!("resets in {}", reset_time(at - now)),
+                _ => "stale".into(),
+            };
+            details.push(format!("{period}{left:.0}% left  ·  {reset}"));
         }
+        let has_usage = !details.is_empty();
         let status = account
             .usage
             .refresh
@@ -198,7 +218,7 @@ fn list(cli: &mut impl Cli, refresh: bool) -> Result<Vec<TrayItem>, &'static str
             _ => "Refresh failed",
         };
         if !detail.is_empty() {
-            label.push_str(separator);
+            label.push_str("  ·  ");
             label.push_str(detail);
         }
         items.push(
@@ -209,11 +229,17 @@ fn list(cli: &mut impl Cli, refresh: bool) -> Result<Vec<TrayItem>, &'static str
             )
             .enabled(!account.active),
         );
+        for line in details {
+            // AppKit folds these rows into the preceding account's native subtitle.
+            #[cfg(target_os = "macos")]
+            let line = format!("\n{line}");
+            items.push(note(&line));
+        }
     }
     if items.is_empty() {
         items.push(note("No saved accounts"));
     }
-    Ok(items)
+    items
 }
 
 fn login_menu() -> Vec<TrayItem> {
@@ -257,6 +283,32 @@ fn switch(cli: &mut impl Cli, key: &str) -> Result<(), &'static str> {
         Some("deferred") => Err("Account changed. Restart Codex after the current turn."),
         _ => Err("Account changed. Restart Codex to apply it."),
     }
+}
+
+fn remove(cli: &mut impl Cli, key: &str) -> Result<(), &'static str> {
+    // The helper falls back to fragment matching if the exact key disappeared.
+    let list = load_accounts(cli, false)?;
+    if !list
+        .accounts
+        .iter()
+        .any(|a| a.account_key == key && a.removable(&list))
+    {
+        return Err("Account is active or no longer saved. Nothing removed.");
+    }
+    let output = cli
+        .run(&["remove", key, "--json"])
+        .map_err(|_| "Couldn’t start codex-auth")?;
+    let error = "Couldn’t confirm removal. Check the saved accounts.";
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| error)?;
+    if !output.success
+        || reply["schema_version"] != 1
+        || reply["command"] != "remove"
+        || !matches!(reply["removed"].as_array().map(Vec::as_slice),
+            Some([account]) if account["account_key"] == key)
+    {
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn note(message: &str) -> TrayItem {
@@ -303,13 +355,44 @@ fn update_result(result: Result<Option<String>, &'static str>) -> TrayItem {
 }
 
 fn tray_menu(
-    accounts: &[TrayItem],
+    accounts: &Result<List, &'static str>,
+    warning: Option<&str>,
     update: Option<&TrayItem>,
     busy: Option<&str>,
 ) -> Vec<TrayItem> {
-    let mut items = accounts.to_vec();
+    let mut items = vec![note("Codex Switch")];
+    items.extend(warning.map(note));
+    match accounts {
+        Ok(list) => {
+            let now = SystemTime::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_secs() as i64;
+            items.extend(account_rows(list, now));
+        }
+        Err(message) => items.push(note(message)),
+    }
     items.push(TrayItem::Separator);
     items.push(TrayItem::action("login", "Add Account…"));
+    if let Ok(list) = accounts {
+        let mut choices = Vec::new();
+        for account in list.accounts.iter().filter(|a| a.removable(list)) {
+            choices.push(TrayItem::submenu(
+                account.label(),
+                [
+                    note("Remove this saved sign-in?"),
+                    TrayItem::action("cancel-remove", "Cancel"),
+                    TrayItem::action(
+                        format!("remove:{}", account.account_key),
+                        format!("Remove {}", account.email),
+                    ),
+                ],
+            ));
+        }
+        if !choices.is_empty() {
+            items.push(TrayItem::submenu("Remove Account", choices));
+        }
+    }
     items.push(if busy == Some("refresh") {
         note("Refreshing usage…")
     } else {
@@ -366,24 +449,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // even while the menu is open.
     std::thread::spawn(move || {
         let mut show_result = false;
-        let mut items = Vec::new();
+        let mut accounts = Err("Loading accounts…");
+        let mut warning = None;
         let mut update = None;
         while let Ok(event) = events.recv() {
-            let mut warning = None;
+            if matches!(event, TrayEvent::MenuOpened) && show_result {
+                // Preserve the last result, but recalculate its countdowns.
+                show_result = false;
+                tray.set_menu(tray_menu(&accounts, warning, update.as_ref(), None));
+                continue;
+            }
+            warning = None;
             let mut refresh = false;
             if let TrayEvent::Menu(id) = event {
                 if id == "updates" {
-                    tray.set_menu(tray_menu(&items, None, Some("updates")));
+                    tray.set_menu(tray_menu(&accounts, warning, None, Some("updates")));
                     update = Some(update_result(check_for_updates(
                         &mut curl_path(),
                         env!("CARGO_PKG_VERSION"),
                     )));
-                    tray.set_menu(tray_menu(&items, update.as_ref(), None));
+                    tray.set_menu(tray_menu(&accounts, warning, update.as_ref(), None));
                     continue;
                 }
                 if let Some(key) = id.strip_prefix("switch:") {
                     tray.set_menu(vec![note("Switching account…")]);
                     warning = switch(&mut cli, key).err();
+                } else if let Some(key) = id.strip_prefix("remove:") {
+                    tray.set_menu(vec![note("Removing account…")]);
+                    warning = remove(&mut cli, key).err();
+                } else if id == "cancel-remove" {
+                    continue;
                 } else if id == "login" {
                     tray.set_menu(login_menu());
                     match run_login(&mut command(&cli), &events, Duration::from_secs(300)) {
@@ -402,21 +497,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     login_handle.quit();
                     return;
                 } else if id == "refresh" {
-                    tray.set_menu(tray_menu(&items, update.as_ref(), Some("refresh")));
+                    tray.set_menu(tray_menu(
+                        &accounts,
+                        warning,
+                        update.as_ref(),
+                        Some("refresh"),
+                    ));
                     refresh = true;
                 }
-            } else if show_result {
-                // Preserve warnings and fresh usage if the menu closed during the request.
-                show_result = false;
-                continue;
             }
-            let accounts = list(&mut cli, refresh);
-            items = vec![note("Codex Switch")];
-            if let Some(message) = warning {
-                items.push(note(message));
-            }
-            items.extend(accounts.unwrap_or_else(|message| vec![note(message)]));
-            tray.set_menu(tray_menu(&items, update.as_ref(), None));
+            accounts = load_accounts(&mut cli, refresh);
+            tray.set_menu(tray_menu(&accounts, warning, update.as_ref(), None));
             show_result = refresh || warning.is_some();
         }
     });
