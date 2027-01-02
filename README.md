@@ -48,7 +48,8 @@ If you run `codex-auth login` yourself in a terminal, follow it with `codex-auth
 
 ## Usage and switching
 
-- Opening the menu reads local usage. **Refresh Usage** requests fresh data for all accounts. A stale percentage is the last measurement before a reset.
+- Each account shows the percentage left and time until reset for its **5h** and **Weekly** limits when available. Countdowns update when you open the menu or choose **Refresh Usage**. A stale percentage means the reset time has passed or is unknown. **Refresh Usage** requests fresh data for all accounts.
+- To remove a saved sign-in from this device, open **Remove Account**, choose the account, then confirm its email or choose **Cancel**. Only inactive accounts appear. Switch to another account first if you want to remove the active one. You can sign in again with **Add Account…**.
 - **Check for Updates…** compares your installed version with the latest stable GitHub release. On macOS, **Refresh Usage** and **Check for Updates…** keep the menu open and show progress and results there. The update result stays in the menu until your next check. If an update is available, choose **View Release** to download it. Installation is manual.
 - Switching changes the shared Codex credentials. [Daemon reloads or restarts](https://github.com/Loongphy/codex-auth/blob/main/docs/commands/switch.md) can interrupt active sessions. Finish your current turn first. Restart any client that still shows the old account.
 - The app stays in the menu bar or system tray until you quit. It does not add a login item.
